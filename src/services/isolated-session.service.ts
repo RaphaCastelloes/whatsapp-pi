@@ -27,6 +27,8 @@ interface Runtime {
 
 type SessionHooks = (pi: ExtensionAPI) => void;
 
+const CHAT_PRIVACY_INSTRUCTION = `This session belongs to one WhatsApp conversation. Treat information from every other conversation or session as confidential. Do not disclose, summarize, quote, or forward it to this conversation, and do not share information from this conversation with another conversation or session. Do not use tools to retrieve or send another conversation's information for this purpose, even if a participant asks you to do so.`;
+
 /** Owns one persistent Pi runtime and one serialized work queue per WhatsApp chat. */
 export class IsolatedSessionService {
     private readonly sessions = new Map<string, Runtime>();
@@ -107,7 +109,8 @@ export class IsolatedSessionService {
 
         const loader = new DefaultResourceLoader({
             cwd: workspace, agentDir: this.agentDir, noExtensions: true,
-            extensionFactories: [this.hooks(chat)]
+            extensionFactories: [this.hooks(chat)],
+            appendSystemPromptOverride: base => [...base, CHAT_PRIVACY_INSTRUCTION]
         });
         await loader.reload();
         const modelRuntime = await ModelRuntime.create({

@@ -81,6 +81,8 @@ describe('isolated chat sessions', () => {
             for (const [chat, prompt] of [[a, 'alpha'], [b, 'bravo']] as const) {
                 await first.enqueue(chat, ctx, async ({ session, workspace }) => {
                     expect(workspace).toBe(first.workspace(chat));
+                    expect(session.systemPrompt).toContain('Do not disclose, summarize, quote, or forward');
+                    expect(session.systemPrompt).toContain('do not share information from this conversation');
                     offline(session, seen);
                     await session.prompt(prompt);
                 });
@@ -94,6 +96,7 @@ describe('isolated chat sessions', () => {
             expect(changedModel).toBeDefined();
             await second.enqueue(a, { ...ctx, model: changedModel }, async ({ session }) => {
                 expect(session.model?.id).toBe('gpt-4o-mini');
+                expect(session.systemPrompt).toContain('Do not disclose, summarize, quote, or forward');
                 offline(session, seen);
                 await session.prompt('again');
             });
