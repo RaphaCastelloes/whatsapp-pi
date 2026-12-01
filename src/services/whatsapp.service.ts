@@ -1,5 +1,6 @@
 import {
     makeWASocket,
+    fetchLatestWaWebVersion,
     extractMessageContent,
     generateMessageIDV2,
     DisconnectReason,
@@ -11,7 +12,8 @@ import {
     type MessageUpsertType,
     type AnyMessageContent,
     type BaileysEventMap,
-    type MiscMessageGenerationOptions
+    type MiscMessageGenerationOptions,
+    type WAVersion
 } from 'baileys';
 import P from 'pino';
 import { SessionManager } from './session.manager.js';
@@ -113,6 +115,7 @@ interface BoomLikeError {
 export class WhatsAppService {
     private static readonly INITIAL_RECONNECT_DELAY_MS = 5_000;
     private static readonly MAX_RECONNECT_DELAY_MS = 120_000;
+    private static readonly VERSION_LOOKUP_TIMEOUT_MS = 10_000;
 
     private socket?: WhatsAppSocketLike;
     private sessionManager: SessionManager;
@@ -569,15 +572,36 @@ export class WhatsAppService {
         });
     }
 
-    private async createSocket(): Promise<WhatsAppSocketLike> {
-        const { state, saveCreds } = await this.sessionManager.getAuthState();
-        this.saveCreds = saveCreds;
+    private async resolveWebVersion(): Promise<WAVersion | undefined> {
+        const controller = new AbortController();
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+        try {
+            const result = await Promise.race([
+                fetchLatestWaWebVersion({ signal: controller.signal }),
+                new Promise<undefined>(resolve => {
+                    timeout = setTimeout(() => {
+                        controller.abort();
+                        resolve(undefined);
+                    }, WhatsAppService.VERSION_LOOKUP_TIMEOUT_MS);
+                })
+            ]);
+            if (result?.isLatest) return result.version;
+        } catch {
+            // Use Baileys' bundled version if the lookup fails.
+        } finally {
+            if (timeout) clearTimeout(timeout);
+        }
+        fileLog('[start] WhatsApp Web version lookup failed or timed out; using bundled version');
+        return undefined;
+    }
 
+    private createSocket(state: Awaited<ReturnType<SessionManager['getAuthState']>>['state'], version?: WAVersion): WhatsAppSocketLike {
         const logger = P({ level: this.verboseMode ? 'trace' : 'silent' });
 
         const groupMetadataCache = this.groupMetadataCache;
 
         const socket: WhatsAppSocketLike = makeWASocket({
+            ...(version ? { version } : {}),
             printQRInTerminal: false,
             auth: {
                 creds: state.creds,
@@ -615,6 +639,7 @@ export class WhatsAppService {
     private async startSocket(options: WhatsAppStartOptions) {
         fileLog(`[start] Starting WhatsApp service, isReconnecting=${this.isReconnecting}`);
         this.intentionalStop = false;
+        const generation = this.sessionGeneration;
         if (this.isReconnecting) {
             fileLog('[start] Skipping - reconnect already in progress');
             return;
@@ -622,6 +647,12 @@ export class WhatsAppService {
         this.onStatusUpdate?.(t('service.whatsapp.connecting'));
 
         this.cleanupSocket();
+
+        const { state, saveCreds } = await this.sessionManager.getAuthState();
+        if (this.intentionalStop || generation !== this.sessionGeneration) return;
+        const version = await this.resolveWebVersion();
+        if (this.intentionalStop || generation !== this.sessionGeneration) return;
+        this.saveCreds = saveCreds;
 
         const originalConsoleLog = console.log;
         const originalConsoleWarn = console.warn;
@@ -635,7 +666,7 @@ export class WhatsAppService {
         }
 
         try {
-            const socket = await this.createSocket();
+            const socket = this.createSocket(state, version);
             this.setSocket(socket);
             this.registerSocketListeners(socket, options, this.saveCreds ?? (async () => {}));
             socketInitialized = true;
@@ -1229,6 +1260,7 @@ export class WhatsAppService {
         fileLog('[logout] Logging out - setting intentional stop');
         this.intentionalStop = true;
         this.sessionGeneration++;
+        this.startPromise = undefined;
         await this.socket?.logout();
         this.cleanupSocket();
         this.isReconnecting = false;
@@ -1242,6 +1274,7 @@ export class WhatsAppService {
         fileLog('[stop] Stopping WhatsApp service - setting intentional stop');
         this.intentionalStop = true;
         this.sessionGeneration++;
+        this.startPromise = undefined;
         try {
             await this.saveCreds?.();
         } catch (error) {

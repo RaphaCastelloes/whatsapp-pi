@@ -23,13 +23,13 @@ const baileysMocks = vi.hoisted(() => {
 
     return {
         sockets,
-        makeWASocket: vi.fn(() => createSocket()),
-        fetchLatestBaileysVersion: vi.fn().mockResolvedValue({ version: [2, 3000, 0] }),
+        makeWASocket: vi.fn((_config: any) => createSocket()),
+        fetchLatestWaWebVersion: vi.fn().mockResolvedValue({ version: [2, 3000, 1], isLatest: true }),
         makeCacheableSignalKeyStore: vi.fn((_keys: any, _logger: any) => _keys),
         reset() {
             sockets.length = 0;
-            this.makeWASocket.mockReset().mockImplementation(() => createSocket());
-            this.fetchLatestBaileysVersion.mockReset().mockResolvedValue({ version: [2, 3000, 0] });
+            this.makeWASocket.mockReset().mockImplementation((_config: any) => createSocket());
+            this.fetchLatestWaWebVersion.mockReset().mockResolvedValue({ version: [2, 3000, 1], isLatest: true });
             this.makeCacheableSignalKeyStore.mockReset().mockImplementation((_keys: any, _logger: any) => _keys);
         }
     };
@@ -37,7 +37,7 @@ const baileysMocks = vi.hoisted(() => {
 
 vi.mock('baileys', () => ({
     makeWASocket: baileysMocks.makeWASocket,
-    fetchLatestBaileysVersion: baileysMocks.fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion: baileysMocks.fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore: baileysMocks.makeCacheableSignalKeyStore,
     DisconnectReason: {
         loggedOut: 401,
@@ -93,6 +93,79 @@ describe('WhatsAppService reconnect behaviour', () => {
         await Promise.all([firstStart, secondStart]);
 
         expect(baileysMocks.makeWASocket).toHaveBeenCalledOnce();
+        await service.stop();
+    });
+
+    it('uses the current web version and refreshes it when reconnecting after a 405', async () => {
+        vi.useFakeTimers();
+        const { WhatsAppService } = await import('../../src/services/whatsapp.service.ts');
+        const sessionManager = createSessionManager();
+        const service = new WhatsAppService(sessionManager as any);
+        baileysMocks.fetchLatestWaWebVersion
+            .mockResolvedValueOnce({ version: [2, 3000, 100], isLatest: true })
+            .mockResolvedValueOnce({ version: [2, 3000, 200], isLatest: true });
+
+        await service.start();
+        expect(baileysMocks.makeWASocket.mock.calls[0][0].version).toEqual([2, 3000, 100]);
+        await baileysMocks.sockets[0].handlers.get('connection.update')!({
+            connection: 'close',
+            lastDisconnect: { error: { message: 'Connection Failure', output: { statusCode: 405 } } }
+        });
+        await vi.advanceTimersByTimeAsync(5_000);
+
+        expect(baileysMocks.makeWASocket.mock.calls[1][0].version).toEqual([2, 3000, 200]);
+        expect(sessionManager.deleteAuthState).not.toHaveBeenCalled();
+        await service.stop();
+    });
+
+    it.each([
+        ['failed lookup', () => baileysMocks.fetchLatestWaWebVersion.mockResolvedValueOnce({ version: [2, 3000, 0], isLatest: false })],
+        ['rejected lookup', () => baileysMocks.fetchLatestWaWebVersion.mockRejectedValueOnce(new Error('network error'))]
+    ])('uses the bundled version after a %s', async (_description, mockLookup) => {
+        const { WhatsAppService } = await import('../../src/services/whatsapp.service.ts');
+        const service = new WhatsAppService(createSessionManager() as any);
+        mockLookup();
+
+        await service.start();
+        expect(baileysMocks.makeWASocket.mock.calls[0][0].version).toBeUndefined();
+        await service.stop();
+    });
+
+    it('aborts a slow version lookup and falls back to the bundled version', async () => {
+        vi.useFakeTimers();
+        const { WhatsAppService } = await import('../../src/services/whatsapp.service.ts');
+        const service = new WhatsAppService(createSessionManager() as any);
+        baileysMocks.fetchLatestWaWebVersion.mockImplementationOnce(() => new Promise(() => {}));
+
+        const start = service.start();
+        await Promise.resolve();
+        const signal = baileysMocks.fetchLatestWaWebVersion.mock.calls[0][0].signal as AbortSignal;
+        await vi.advanceTimersByTimeAsync(10_000);
+        await start;
+
+        expect(signal.aborted).toBe(true);
+        expect(baileysMocks.makeWASocket.mock.calls[0][0].version).toBeUndefined();
+        await service.stop();
+    });
+
+    it.each(['stop', 'logout'] as const)('%s cancels startup while the version lookup is pending', async action => {
+        const { WhatsAppService } = await import('../../src/services/whatsapp.service.ts');
+        const service = new WhatsAppService(createSessionManager() as any);
+        let resolveVersion!: (value: { version: number[]; isLatest: boolean }) => void;
+        baileysMocks.fetchLatestWaWebVersion.mockImplementationOnce(() => new Promise(resolve => {
+            resolveVersion = resolve;
+        }));
+
+        const oldStart = service.start();
+        await Promise.resolve();
+        await service[action]();
+        await service.start();
+        const activeSocket = service.getSocket();
+        resolveVersion({ version: [2, 3000, 100], isLatest: true });
+        await oldStart;
+
+        expect(baileysMocks.makeWASocket).toHaveBeenCalledOnce();
+        expect(service.getSocket()).toBe(activeSocket);
         await service.stop();
     });
 

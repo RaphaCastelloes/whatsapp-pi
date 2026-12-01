@@ -12,14 +12,14 @@ const baileysMocks = vi.hoisted(() => {
     return {
         socket,
         makeWASocket: vi.fn(() => socket),
-        fetchLatestBaileysVersion: vi.fn().mockResolvedValue({ version: [2, 3000, 0] }),
+        fetchLatestWaWebVersion: vi.fn().mockResolvedValue({ version: [2, 3000, 1], isLatest: true }),
         makeCacheableSignalKeyStore: vi.fn((_keys, _logger) => _keys)
     };
 });
 
 vi.mock('baileys', () => ({
     makeWASocket: baileysMocks.makeWASocket,
-    fetchLatestBaileysVersion: baileysMocks.fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion: baileysMocks.fetchLatestWaWebVersion,
     makeCacheableSignalKeyStore: baileysMocks.makeCacheableSignalKeyStore,
     DisconnectReason: {
         loggedOut: 401,
