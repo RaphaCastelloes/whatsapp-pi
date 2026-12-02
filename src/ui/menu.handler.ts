@@ -1,17 +1,13 @@
 import { WhatsAppService } from '../services/whatsapp.service.js';
 import { SessionManager, type Contact } from '../services/session.manager.js';
-import { validatePhoneNumber, type RecentConversationMessage, type RecentConversationSummary } from '../models/whatsapp.types.js';
+import { validatePhoneNumber, type RecentConversationSummary } from '../models/whatsapp.types.js';
 import { RecentsService } from '../services/recents.service.js';
 import { showMessageDetailView } from './message-detail.view.js';
 import { showMessageReplyView } from './message-reply.view.js';
 import { printPairingQr } from './pairing-qr.js';
+import { selectPaginated } from './paginated-select.js';
 import type { ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { t } from '../i18n.js';
-
-interface HistoryOptionEntry {
-    label: string;
-    message: RecentConversationMessage;
-}
 
 interface GroupedRecentEntry {
     conversations: RecentConversationSummary[];
@@ -99,30 +95,85 @@ export class MenuHandler {
             case recentsLabel:
                 await this.manageRecents(ctx);
                 break;
-            case historyScopeLabel: {
-                const scopes = await this.recentsService.getHistoryScopes();
-                const current = t('archive.menu.current');
-                const entries = scopes.map(scope => ({ scope, label: `${scope.profile}: ${scope.account ?? 'legacy-unassigned'} (${scope.id.slice(0, 8)})` }));
-                const selected = await ctx.ui.select(historyScopeLabel, [current, ...entries.map(entry => entry.label), backLabel]);
-                if (selected && selected !== backLabel) {
-                    await this.recentsService.selectHistoryScope(selected === current ? undefined : entries.find(entry => entry.label === selected)?.scope.id);
-                    await this.manageRecents(ctx);
-                }
+            case historyScopeLabel:
+                await this.manageHistoryScope(ctx);
                 break;
-            }
         }
     }
 
-    private async manageAllowList(ctx: ExtensionCommandContext) {
+    private async manageHistoryScope(ctx: ExtensionCommandContext) {
+        let scopes: Awaited<ReturnType<RecentsService['getHistoryScopes']>>;
+        let hasLegacy: boolean;
+        try {
+            [scopes, hasLegacy] = await Promise.all([
+                this.recentsService.getHistoryScopes(),
+                this.recentsService.hasLegacyHistory()
+            ]);
+        } catch {
+            ctx.ui.notify(t('archive.degraded'), 'error');
+            return;
+        }
+
+        const state = this.recentsService.getArchiveState();
+        const selectedScope = this.recentsService.getSelectedHistoryScope();
+        const formatAccount = (account: string) => {
+            const phone = /^(\d+)@s\.whatsapp\.net$/.exec(account);
+            return phone ? `+${phone[1]}` : account;
+        };
+        const accountScopes = scopes.filter(scope => scope.account && scope.id !== state?.scopeId);
+        const names = [
+            ...(state?.account ? [formatAccount(state.account)] : []),
+            ...accountScopes.map(scope => formatAccount(scope.account!))
+        ];
+        const nameCounts = new Map<string, number>();
+        for (const name of names) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+        const nameIndexes = new Map<string, number>();
+        const distinctName = (name: string) => {
+            if (nameCounts.get(name) === 1) return name;
+            const index = (nameIndexes.get(name) ?? 0) + 1;
+            nameIndexes.set(name, index);
+            return t('archive.menu.disambiguate', { account: name, index });
+        };
+        const markSelected = (label: string, selected: boolean) =>
+            selected ? t('archive.menu.selected', { label }) : label;
+        const currentLabel = state?.account
+            ? t(this.whatsappService.getEffectiveStatus() === 'connected' ? 'archive.menu.currentAccount' : 'archive.menu.lastAccount',
+                { account: distinctName(formatAccount(state.account)) })
+            : t('archive.menu.noAccount');
+        const entries: Array<{ label: string; scope?: string }> = [{
+            label: markSelected(currentLabel, !selectedScope || selectedScope === state?.scopeId)
+        }];
+        for (const scope of accountScopes) {
+            const account = distinctName(formatAccount(scope.account!));
+            entries.push({
+                label: markSelected(t('archive.menu.account', { account }), selectedScope === scope.id),
+                scope: scope.id
+            });
+        }
+        if (hasLegacy) entries.push({
+            label: markSelected(t('archive.menu.legacy'), selectedScope === 'legacy-unassigned'),
+            scope: 'legacy-unassigned'
+        });
+
+        const choice = await selectPaginated(ctx.ui, {
+            title: t('archive.menu.title'), items: entries, label: entry => entry.label
+        });
+        if (choice.kind === 'item') {
+            await this.recentsService.selectHistoryScope(choice.item.scope);
+            await this.manageRecents(ctx);
+        }
+    }
+
+    private async manageAllowList(ctx: ExtensionCommandContext, page = 0) {
         const list = this.sortContactsAlphabetically(this.sessionManager.getAllowList());
         const title = t('menu.allowed.title');
         const addNumberLabel = t('menu.allowed.addNumber');
-        const backLabel = t('menu.root.back');
-        const options = [...list.map(contact => this.formatAllowedContactOption(contact)), addNumberLabel, backLabel];
+        const choice = await selectPaginated(ctx.ui, {
+            title, items: list, label: contact => this.formatAllowedContactOption(contact), page,
+            actions: [{ id: 'add', label: addNumberLabel }]
+        });
 
-        const choice = await ctx.ui.select(title, options);
-
-        if (choice === addNumberLabel) {
+        if (choice.kind === 'action' && choice.action === 'add') {
             const num = await ctx.ui.input(t('menu.allowed.enterNumber'));
             if (num && validatePhoneNumber(num)) {
                 await this.sessionManager.addNumber(num);
@@ -130,25 +181,19 @@ export class MenuHandler {
             } else {
                 ctx.ui.notify(t('menu.allowed.invalidNumber'), 'error');
             }
-            await this.manageAllowList(ctx);
+            await this.manageAllowList(ctx, choice.page);
             return;
         }
 
-        if (choice === backLabel || !choice) {
+        if (choice.kind === 'back') {
             await this.handleCommand(ctx);
             return;
         }
 
-        const selectedContact = list.find(contact => this.formatAllowedContactOption(contact) === choice);
-        if (!selectedContact) {
-            await this.manageAllowList(ctx);
-            return;
-        }
-
-        await this.manageAllowedContact(ctx, selectedContact);
+        if (choice.kind === 'item') await this.manageAllowedContact(ctx, choice.item, choice.page);
     }
 
-    private async manageAllowedContact(ctx: ExtensionCommandContext, contact: Contact) {
+    private async manageAllowedContact(ctx: ExtensionCommandContext, contact: Contact, page = 0) {
         const displayName = this.formatAllowedContactOption(contact);
         const title = t('menu.allowed.contact.title', { displayName });
         const historyLabel = t('menu.allowed.contact.history');
@@ -182,37 +227,37 @@ export class MenuHandler {
             const trimmed = input?.trim() || '';
             if (!validatePhoneNumber(trimmed)) {
                 ctx.ui.notify(t('menu.allowed.invalidNumber'), 'error');
-                await this.manageAllowedContact(ctx, contact);
+                await this.manageAllowedContact(ctx, contact, page);
                 return;
             }
             await this.sessionManager.setContactSendNumber(contact.number, trimmed);
             ctx.ui.notify(t('menu.allowed.contact.numberAdded', { displayName }), 'info');
-            await this.manageAllowedContact(ctx, { ...contact, sendNumber: trimmed });
+            await this.manageAllowedContact(ctx, { ...contact, sendNumber: trimmed }, page);
             return;
         }
 
         if (choice === removeSendNumberLabel) {
             await this.sessionManager.removeContactSendNumber(contact.number);
             ctx.ui.notify(t('menu.allowed.contact.numberRemoved', { displayName }), 'info');
-            await this.manageAllowedContact(ctx, { ...contact, sendNumber: undefined });
+            await this.manageAllowedContact(ctx, { ...contact, sendNumber: undefined }, page);
             return;
         }
 
         if (choice === sendMessageLabel) {
             await this.sendMessageToAllowedContact(ctx, contact);
-            await this.manageAllowedContact(ctx, contact);
+            await this.manageAllowedContact(ctx, contact, page);
             return;
         }
 
         if (choice === historyLabel) {
             await this.showConversationHistoryForContact(ctx, contact.number, displayName);
-            await this.manageAllowedContact(ctx, contact);
+            await this.manageAllowedContact(ctx, contact, page);
             return;
         }
 
         if (choice === printNumberLabel) {
             this.printAllowedContact(ctx, contact.number);
-            await this.manageAllowedContact(ctx, contact);
+            await this.manageAllowedContact(ctx, contact, page);
             return;
         }
 
@@ -222,20 +267,20 @@ export class MenuHandler {
 
             if (!trimmedAlias) {
                 ctx.ui.notify(t('menu.allowed.pleaseEnterAlias'), 'error');
-                await this.manageAllowedContact(ctx, contact);
+                await this.manageAllowedContact(ctx, contact, page);
                 return;
             }
 
             await this.sessionManager.setAllowedContactAlias(contact.number, trimmedAlias);
             ctx.ui.notify(t('menu.allowed.aliasAdded', { number: contact.number }), 'info');
-            await this.manageAllowedContact(ctx, { ...contact, name: trimmedAlias });
+            await this.manageAllowedContact(ctx, { ...contact, name: trimmedAlias }, page);
             return;
         }
 
         if (choice === removeAliasLabel) {
             await this.sessionManager.removeAllowedContactAlias(contact.number);
             ctx.ui.notify(t('menu.allowed.aliasRemoved', { number: contact.number }), 'info');
-            await this.manageAllowedContact(ctx, { ...contact, name: undefined });
+            await this.manageAllowedContact(ctx, { ...contact, name: undefined }, page);
             return;
         }
 
@@ -245,11 +290,11 @@ export class MenuHandler {
                 await this.sessionManager.removeNumber(contact.number);
                 ctx.ui.notify(t('menu.allowed.removed', { displayName }), 'info');
             }
-            await this.manageAllowList(ctx);
+            await this.manageAllowList(ctx, page);
             return;
         }
 
-        await this.manageAllowList(ctx);
+        await this.manageAllowList(ctx, page);
     }
 
     private printAllowedContact(ctx: ExtensionCommandContext, contactNumber: string) {
@@ -264,16 +309,16 @@ export class MenuHandler {
         ctx.ui.notify(this.printedAllowedContacts.join('\n'), 'info');
     }
 
-    private async manageAllowedGroups(ctx: ExtensionCommandContext) {
+    private async manageAllowedGroups(ctx: ExtensionCommandContext, page = 0) {
         const list = this.sortContactsAlphabetically(this.sessionManager.getAllowedGroups());
         const title = t('menu.allowedGroups.title');
         const addGroupLabel = t('menu.allowedGroups.addGroup');
-        const backLabel = t('menu.root.back');
-        const options = [...list.map(group => this.formatAllowedGroupOption(group)), addGroupLabel, backLabel];
+        const choice = await selectPaginated(ctx.ui, {
+            title, items: list, label: group => this.formatAllowedGroupOption(group), page,
+            actions: [{ id: 'add', label: addGroupLabel }]
+        });
 
-        const choice = await ctx.ui.select(title, options);
-
-        if (choice === addGroupLabel) {
+        if (choice.kind === 'action' && choice.action === 'add') {
             const groupJid = await ctx.ui.input(t('menu.allowedGroups.enterGroup'));
             if (groupJid && SessionManager.isGroupJid(groupJid)) {
                 await this.sessionManager.addAllowedGroup(groupJid);
@@ -281,25 +326,19 @@ export class MenuHandler {
             } else {
                 ctx.ui.notify(t('menu.allowedGroups.invalidGroup'), 'error');
             }
-            await this.manageAllowedGroups(ctx);
+            await this.manageAllowedGroups(ctx, choice.page);
             return;
         }
 
-        if (choice === backLabel || !choice) {
+        if (choice.kind === 'back') {
             await this.handleCommand(ctx);
             return;
         }
 
-        const selectedGroup = list.find(group => this.formatAllowedGroupOption(group) === choice);
-        if (!selectedGroup) {
-            await this.manageAllowedGroups(ctx);
-            return;
-        }
-
-        await this.manageAllowedGroup(ctx, selectedGroup);
+        if (choice.kind === 'item') await this.manageAllowedGroup(ctx, choice.item, choice.page);
     }
 
-    private async manageAllowedGroup(ctx: ExtensionCommandContext, group: Contact) {
+    private async manageAllowedGroup(ctx: ExtensionCommandContext, group: Contact, page = 0) {
         const displayName = this.formatAllowedGroupOption(group);
         const title = t('menu.allowedGroups.group.title', { displayName });
         const historyLabel = t('menu.allowedGroups.group.history');
@@ -321,19 +360,19 @@ export class MenuHandler {
 
         if (choice === sendMessageLabel) {
             await this.sendMessageToAllowedGroup(ctx, group);
-            await this.manageAllowedGroup(ctx, group);
+            await this.manageAllowedGroup(ctx, group, page);
             return;
         }
 
         if (choice === historyLabel) {
             await this.showConversationHistoryForContact(ctx, group.number, displayName);
-            await this.manageAllowedGroup(ctx, group);
+            await this.manageAllowedGroup(ctx, group, page);
             return;
         }
 
         if (choice === printGroupLabel) {
             this.printAllowedGroup(ctx, group.number);
-            await this.manageAllowedGroup(ctx, group);
+            await this.manageAllowedGroup(ctx, group, page);
             return;
         }
 
@@ -343,20 +382,20 @@ export class MenuHandler {
 
             if (!trimmedAlias) {
                 ctx.ui.notify(t('menu.allowedGroups.pleaseEnterAlias'), 'error');
-                await this.manageAllowedGroup(ctx, group);
+                await this.manageAllowedGroup(ctx, group, page);
                 return;
             }
 
             await this.sessionManager.setAllowedGroupAlias(group.number, trimmedAlias);
             ctx.ui.notify(t('menu.allowedGroups.aliasAdded', { groupJid: group.number }), 'info');
-            await this.manageAllowedGroup(ctx, { ...group, name: trimmedAlias });
+            await this.manageAllowedGroup(ctx, { ...group, name: trimmedAlias }, page);
             return;
         }
 
         if (choice === removeAliasLabel) {
             await this.sessionManager.removeAllowedGroupAlias(group.number);
             ctx.ui.notify(t('menu.allowedGroups.aliasRemoved', { groupJid: group.number }), 'info');
-            await this.manageAllowedGroup(ctx, { ...group, name: undefined });
+            await this.manageAllowedGroup(ctx, { ...group, name: undefined }, page);
             return;
         }
 
@@ -366,11 +405,11 @@ export class MenuHandler {
                 await this.sessionManager.removeAllowedGroup(group.number);
                 ctx.ui.notify(t('menu.allowedGroups.removed', { displayName }), 'info');
             }
-            await this.manageAllowedGroups(ctx);
+            await this.manageAllowedGroups(ctx, page);
             return;
         }
 
-        await this.manageAllowedGroups(ctx);
+        await this.manageAllowedGroups(ctx, page);
     }
 
     private printAllowedGroup(ctx: ExtensionCommandContext, groupJid: string) {
@@ -385,14 +424,9 @@ export class MenuHandler {
         ctx.ui.notify(this.printedAllowedGroups.join('\n'), 'info');
     }
 
-    private async manageRecents(ctx: ExtensionCommandContext) {
-        const recentConversations = await this.recentsService.getRecentConversations();
+    private async manageRecents(ctx: ExtensionCommandContext, page = 0) {
+        const recentConversations = await this.recentsService.getRecentConversations(undefined, { all: true });
         const groupedEntries = this.groupRecentConversations(recentConversations);
-        const title = t('menu.recents.title');
-        const backLabel = t('menu.root.back');
-        const nextLabel = 'Next';
-        const previousLabel = 'Previous';
-        const pageSize = 10;
 
         if (groupedEntries.length === 0) {
             ctx.ui.notify(t('menu.recents.empty'), 'info');
@@ -400,46 +434,18 @@ export class MenuHandler {
             return;
         }
 
-        for (let page = 0; page * pageSize < groupedEntries.length;) {
-            const start = page * pageSize;
-            const pageEntries = groupedEntries.slice(start, start + pageSize);
-            const options = [
-                ...pageEntries.map(entry => this.formatGroupedRecentOption(entry)),
-                ...(page > 0 ? [previousLabel] : []),
-                ...(start + pageSize < groupedEntries.length ? [nextLabel] : []),
-                backLabel
-            ];
-
-            const choice = await ctx.ui.select(title, options);
-            if (!choice || choice === backLabel) {
-                await this.handleCommand(ctx);
-                return;
-            }
-
-            if (choice === nextLabel) {
-                page += 1;
-                continue;
-            }
-
-            if (choice === previousLabel) {
-                page = Math.max(0, page - 1);
-                continue;
-            }
-
-            const selectedEntry = pageEntries.find(entry =>
-                this.formatGroupedRecentOption(entry) === choice
-            );
-
-            if (!selectedEntry) {
-                return;
-            }
-
-            await this.manageRecentConversation(ctx, selectedEntry.conversations[0]);
-            return;
+        const choice = await selectPaginated(ctx.ui, {
+            title: t('menu.recents.title'), items: groupedEntries,
+            label: entry => this.formatGroupedRecentOption(entry), page
+        });
+        if (choice.kind === 'back') {
+            await this.handleCommand(ctx);
+        } else if (choice.kind === 'item') {
+            await this.manageRecentConversation(ctx, choice.item.conversations[0], choice.page);
         }
     }
 
-    private async manageRecentConversation(ctx: ExtensionCommandContext, conversation: RecentConversationSummary) {
+    private async manageRecentConversation(ctx: ExtensionCommandContext, conversation: RecentConversationSummary, page = 0) {
         const displayName = this.getConversationDisplayName(conversation);
         const isGroup = SessionManager.isGroupJid(conversation.senderNumber);
         const allowedContact = isGroup
@@ -476,7 +482,7 @@ export class MenuHandler {
                 await this.sessionManager.addNumber(conversation.senderNumber, conversation.senderName);
                 ctx.ui.notify(t('menu.recents.addedToAllowList', { number: conversation.senderNumber }), 'info');
             }
-            await this.manageRecentConversation(ctx, conversation);
+            await this.manageRecentConversation(ctx, conversation, page);
             return;
         }
 
@@ -490,17 +496,17 @@ export class MenuHandler {
             await this.manageRecentConversation(ctx, {
                 ...conversation,
                 senderName: undefined
-            });
+            }, page);
             return;
         }
 
         if (choice === historyLabel) {
             await this.showConversationHistory(ctx, conversation);
-            await this.manageRecentConversation(ctx, conversation);
+            await this.manageRecentConversation(ctx, conversation, page);
             return;
         }
 
-        await this.manageRecents(ctx);
+        await this.manageRecents(ctx, page);
     }
 
     private async sendMessageToAllowedContact(ctx: ExtensionCommandContext, contact: Contact) {
@@ -584,45 +590,23 @@ export class MenuHandler {
         }
 
         const sortedHistory = this.sortHistoryByMostRecent(history);
-        const pageSize = 10;
-        const backLabel = t('menu.root.back');
-        const nextLabel = 'Next';
-        const previousLabel = 'Previous';
-
-        for (let page = 0; page * pageSize < sortedHistory.length;) {
-            const start = page * pageSize;
-            const pageHistory = sortedHistory.slice(start, start + pageSize);
-            const historyOptions = this.buildHistoryOptions(pageHistory);
-            const choice = await ctx.ui.select(t('menu.recents.history.title', { displayName }), [
-                ...historyOptions.map(option => option.label),
-                ...(page > 0 ? [previousLabel] : []),
-                ...(start + pageSize < sortedHistory.length || cursor ? [nextLabel] : []),
-                backLabel
-            ]);
-
-            if (!choice || choice === backLabel) {
-                return;
-            }
-
-            if (choice === nextLabel) {
-                if (start + pageSize >= sortedHistory.length && cursor) {
+        let page = 0;
+        for (;;) {
+            const choice = await selectPaginated(ctx.ui, {
+                title: t('menu.recents.history.title', { displayName }),
+                items: sortedHistory,
+                label: message => this.formatHistoryOption(message.timestamp, message.direction, message.text),
+                page,
+                hasMore: () => Boolean(cursor),
+                loadMore: async () => {
                     const older = await this.recentsService.getHistoryPage(senderNumber, { cursor });
                     sortedHistory.push(...this.sortHistoryByMostRecent(older.messages));
                     cursor = older.nextCursor;
                 }
-                page += 1;
-                continue;
-            }
-
-            if (choice === previousLabel) {
-                page = Math.max(0, page - 1);
-                continue;
-            }
-
-            const selectedMessage = this.resolveHistorySelection(choice, historyOptions);
-            if (!selectedMessage) {
-                return;
-            }
+            });
+            page = choice.page;
+            if (choice.kind !== 'item') return;
+            const selectedMessage = choice.item;
 
             const quoteAvailable = selectedMessage.quoteAvailable !== false && Boolean(this.whatsappService.getQuotedMessage(selectedMessage.senderNumber, {
                 messageId: selectedMessage.messageId, fromMe: selectedMessage.direction === 'outgoing',
@@ -656,17 +640,6 @@ export class MenuHandler {
                 });
             }
         }
-    }
-
-    private buildHistoryOptions(history: RecentConversationMessage[]): HistoryOptionEntry[] {
-        return history.map(message => ({
-            label: this.formatHistoryOption(message.timestamp, message.direction, message.text),
-            message
-        }));
-    }
-
-    private resolveHistorySelection(choice: string, options: HistoryOptionEntry[]): RecentConversationMessage | undefined {
-        return options.find(option => option.label === choice)?.message;
     }
 
     private getRecentsGroupKey(conversation: RecentConversationSummary): string {

@@ -54,6 +54,10 @@ export class RecentsService {
     }
     getArchiveState() { const state = this.archive?.getArchiveState(); return state ? { ...state, path: undefined } : undefined; }
     async getHistoryScopes() { return this.archive?.listHistoryScopes() ?? []; }
+    getSelectedHistoryScope() { return this.selectedScope; }
+    async hasLegacyHistory(): Promise<boolean> {
+        return (await this.archive?.historyRecords('legacy-unassigned') ?? []).length > 0;
+    }
     async selectHistoryScope(scope?: string): Promise<void> {
         if (scope && !(await this.getHistoryScopes()).some(entry => entry.id === scope)) throw new Error(t('archive.unknownScope'));
         this.selectedScope = scope;
@@ -255,7 +259,7 @@ export class RecentsService {
         await this.persistStore();
     }
 
-    async getRecentConversations(scope?: string): Promise<RecentConversationSummary[]> {
+    async getRecentConversations(scope?: string, options?: { all?: boolean }): Promise<RecentConversationSummary[]> {
         if (this.archive) {
             const records = await this.archive.historyRecords(scope ?? this.selectedScope);
             const summaries = new Map<string, RecentConversationSummary>();
@@ -274,7 +278,8 @@ export class RecentsService {
                     if (!summaries.has(number)) summaries.set(number, summary);
                 }
             }
-            return this.sortConversationsByLatestMessage([...summaries.values()]).slice(0, 20);
+            const sorted = this.sortConversationsByLatestMessage([...summaries.values()]);
+            return options?.all ? sorted : sorted.slice(0, 20);
         }
         this.rebuildConversationState();
         return [...this.store.conversations];

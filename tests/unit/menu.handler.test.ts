@@ -400,16 +400,18 @@ describe('MenuHandler', () => {
         const ctx = createContext({
             selects: [
                 'Recents',
-                (_title, options) => {
+                (title, options) => {
+                    expect(title).toBe('Recents · Page 1 of 2');
                     expect(options).toHaveLength(12);
-                    expect(options.at(-2)).toBe('Next');
+                    expect(options.at(-2)).toBe('Next page');
                     expect(options.at(-1)).toBe('Back');
-                    return 'Next';
+                    return 'Next page';
                 },
-                (_title, options) => {
+                (title, options) => {
+                    expect(title).toBe('Recents · Page 2 of 2');
                     expect(options).toHaveLength(3);
                     expect(options[0]).toContain('Contact 1');
-                    expect(options).toContain('Previous');
+                    expect(options).toContain('Previous page');
                     expect(options).toContain('Back');
                     return 'Back';
                 },
@@ -421,6 +423,85 @@ describe('MenuHandler', () => {
         await handler.handleCommand(ctx as any);
 
         expect(recentsService.getRecentConversations).toHaveBeenCalledOnce();
+        expect(recentsService.getRecentConversations).toHaveBeenCalledWith(undefined, { all: true });
+    });
+
+    it('returns to the same recents page after opening a conversation', async () => {
+        const { whatsappService, sessionManager, recentsService } = createServices();
+        recentsService.getRecentConversations.mockResolvedValue(Array.from({ length: 21 }, (_, index) => ({
+            senderNumber: `+1555000${index}`,
+            senderName: `Contact ${index}`,
+            lastMessagePreview: `preview ${index}`,
+            lastMessageTime: 1234567890 + index,
+            lastMessageDirection: 'outgoing',
+            messageCount: 1,
+            isAllowed: false
+        })));
+        const ctx = createContext({ selects: [
+            'Recents', 'Next page', 'Next page',
+            (_title, options) => options[0],
+            'Back',
+            (title, options) => {
+                expect(title).toBe('Recents · Page 3 of 3');
+                expect(options[0]).toContain('Contact 20');
+                return 'Previous page';
+            },
+            (title) => { expect(title).toBe('Recents · Page 2 of 3'); return 'Back'; },
+            'Back'
+        ] });
+        await new MenuHandler(whatsappService as any, sessionManager as any, recentsService as any).handleCommand(ctx as any);
+    });
+
+    it.each([
+        ['Allowed Contacts', 'getAllowList', 'Add Contact', 'Contact 10 [+155500010]'],
+        ['Allowed Groups', 'getAllowedGroups', 'Add Group', 'Contact 10 (120363000010@g.us)']
+    ])('paginates %s and restores the page after opening an entry', async (root, method, add, expected) => {
+        const { whatsappService, sessionManager, recentsService } = createServices();
+        const groups = method === 'getAllowedGroups';
+        sessionManager[method as 'getAllowList' | 'getAllowedGroups'].mockReturnValue(
+            Array.from({ length: 11 }, (_, index) => ({
+                number: groups ? `1203630000${String(index).padStart(2, '0')}@g.us` : `+1555000${String(index).padStart(2, '0')}`,
+                name: `Contact ${String(index).padStart(2, '0')}`
+            }))
+        );
+        const ctx = createContext({ selects: [
+            root,
+            (title, options) => {
+                expect(title).toBe(`${root} · Page 1 of 2`);
+                expect(options).toContain(add);
+                return 'Next page';
+            },
+            (title, options) => {
+                expect(title).toBe(`${root} · Page 2 of 2`);
+                expect(options).toContain(add);
+                expect(options[0]).toBe(expected);
+                return options[0];
+            },
+            'Back',
+            (title) => { expect(title).toBe(`${root} · Page 2 of 2`); return 'Back'; },
+            'Back'
+        ] });
+        await new MenuHandler(whatsappService as any, sessionManager as any, recentsService as any).handleCommand(ctx as any);
+    });
+
+    it('clamps the allowed contacts page after deleting its last entry', async () => {
+        const { whatsappService, sessionManager, recentsService } = createServices();
+        const contacts = Array.from({ length: 11 }, (_, index) => ({
+            number: `+1555000${String(index).padStart(2, '0')}`, name: `Contact ${String(index).padStart(2, '0')}`
+        }));
+        sessionManager.getAllowList.mockImplementation(() => contacts);
+        sessionManager.removeNumber.mockImplementation(async () => { contacts.pop(); });
+        const ctx = createContext({ selects: [
+            'Allowed Contacts', 'Next page', (_title, options) => options[0], 'Remove Contact',
+            (title, options) => {
+                expect(title).toBe('Allowed Contacts');
+                expect(options).not.toContain('Previous page');
+                return 'Back';
+            },
+            'Back'
+        ], confirms: [true] });
+        await new MenuHandler(whatsappService as any, sessionManager as any, recentsService as any).handleCommand(ctx as any);
+        expect(sessionManager.removeNumber).toHaveBeenCalledWith('+155500010');
     });
 
     it('shows History first in the recents action menu', async () => {
@@ -480,13 +561,13 @@ describe('MenuHandler', () => {
                 'History',
                 (_title, options) => {
                     expect(options).toHaveLength(12);
-                    expect(options.at(-2)).toBe('Next');
+                    expect(options.at(-2)).toBe('Next page');
                     expect(options.at(-1)).toBe('Back');
-                    return 'Next';
+                    return 'Next page';
                 },
                 (_title, options) => {
                     expect(options).toHaveLength(3);
-                    expect(options).toContain('Previous');
+                    expect(options).toContain('Previous page');
                     expect(options).toContain('Back');
                     return 'Back';
                 },
@@ -499,6 +580,58 @@ describe('MenuHandler', () => {
         await handler.handleCommand(ctx as any);
 
         expect(recentsService.getConversationHistory).toHaveBeenCalledWith('+5511999998888');
+    });
+
+    it('loads older archive messages on demand and keeps the page after viewing a message', async () => {
+        const { whatsappService, sessionManager, recentsService } = createServices();
+        sessionManager.getAllowList.mockReturnValue([{ number: '+5511999998888', name: 'Ana' }]);
+        const messages = Array.from({ length: 21 }, (_, index) => ({
+            messageId: `MSG${index}`,
+            senderNumber: '+5511999998888',
+            text: `message ${index}`,
+            direction: 'incoming',
+            timestamp: 1234567890 + index * 1000
+        }));
+        const getHistoryPage = vi.fn()
+            .mockResolvedValueOnce({ messages: messages.slice(1), nextCursor: 'older' })
+            .mockResolvedValueOnce({ messages: messages.slice(0, 1), nextCursor: undefined });
+        Object.assign(recentsService, { getArchiveState: () => ({ enabled: true }), getHistoryPage });
+        const ctx = createContext({ selects: [
+            'Allowed Contacts', 'Ana [+5511999998888]', 'History',
+            (title) => { expect(title).toContain('Page 1'); return 'Next page'; },
+            (title) => {
+                expect(title).toContain('Page 2');
+                expect(getHistoryPage).toHaveBeenCalledTimes(1);
+                return 'Next page';
+            },
+            (title, options) => { expect(title).toContain('Page 3 of 3'); return options[0]; },
+            (title) => { expect(title).toContain('Page 3 of 3'); return 'Previous page'; },
+            (title) => { expect(title).toContain('Page 2 of 3'); return 'Back'; },
+            'Back', 'Back', 'Back'
+        ] });
+        await new MenuHandler(whatsappService as any, sessionManager as any, recentsService as any).handleCommand(ctx as any);
+        expect(getHistoryPage).toHaveBeenNthCalledWith(2, '+5511999998888', { cursor: 'older' });
+        expect(showMessageDetailView).toHaveBeenCalledWith(ctx, expect.objectContaining({ messageId: 'MSG0' }));
+    });
+
+    it('opens the correct message when history previews are identical', async () => {
+        const { whatsappService, sessionManager, recentsService } = createServices();
+        sessionManager.getAllowedGroups.mockReturnValue([{ number: '120363123@g.us', name: 'Group' }]);
+        recentsService.getConversationHistory.mockResolvedValue(['first', 'second'].map(messageId => ({
+            messageId, senderNumber: '120363123@g.us', text: 'same',
+            direction: 'incoming', timestamp: 1234567890
+        })));
+        const ctx = createContext({ selects: [
+            'Allowed Groups', 'Group (120363123@g.us)', 'History',
+            (_title, options) => {
+                expect(options[0]).toMatch(/ \(1\)$/);
+                expect(options[1]).toMatch(/ \(2\)$/);
+                return options[1];
+            },
+            'Back', 'Back', 'Back', 'Back'
+        ] });
+        await new MenuHandler(whatsappService as any, sessionManager as any, recentsService as any).handleCommand(ctx as any);
+        expect(showMessageDetailView).toHaveBeenCalledWith(ctx, expect.objectContaining({ messageId: 'second' }));
     });
 
     it('shows recent conversation history options', async () => {

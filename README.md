@@ -137,7 +137,9 @@ See the [media reference](docs/technical-reference.md#sending-files-and-native-r
 
 ## Local archive and history
 
-Conversation history is stored locally and remains available while disconnected. Account partitions keep history separate; the **Local history scope** menu can select a known account or the read-only legacy view. Retention is limited to **1,000 records per conversation, 30 days, and 100 MiB per account partition**. View-once content is excluded, and disappearing-message expiry takes precedence.
+Conversation history is stored locally and remains available while disconnected. Account partitions keep history separate; **History** lets you follow the current account or view another known account's history without switching the connected account. Older history that cannot be attributed to an account appears separately as read-only when available. Retention is limited to **1,000 records per conversation, 30 days, and 100 MiB per account partition**. View-once content is excluded, and disappearing-message expiry takes precedence.
+
+Recents, allowed contacts and groups, history accounts, and message history use pages of 10 entries. Use **Next page** and **Previous page** to navigate; returning from an entry keeps its list page. Archive-backed Recents can show more than 20 conversations, while the legacy recents store remains limited to its retained entries.
 
 The inbox tools read local history without fetching messages or marking them as read. To request older messages from WhatsApp, use `request_wa_history` while connected to an allowed or bound chat; availability depends on WhatsApp and the linked device. Full initial history sync is opt-in with `--whatsapp-history-full`.
 
